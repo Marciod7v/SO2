@@ -10,6 +10,8 @@
 #include "../common/filesystem.h"
 #include <sys/stat.h>
 #include <errno.h>
+
+
 int main(int argc, char **argv){
     DataCenter dc;
     if(datacenter_init(&dc)) {
@@ -93,9 +95,40 @@ int main(int argc, char **argv){
     memcpy(rqname, request + 1, MAX_PIPE_PATH_LENGTH);
     memcpy(resname,request + 1 + MAX_PIPE_PATH_LENGTH, MAX_PIPE_PATH_LENGTH);
     memcpy(&client_id, request + 1 + 2*MAX_PIPE_PATH_LENGTH, sizeof(unsigned int));
+    
     printf("%d %s %s %u\n",request[0], rqname, resname, client_id);
-
     close(fd_fifo);
+
+    int fd_reqname = open(rqname,O_RDONLY);
+    if(fd_reqname == -1){
+        perror("Failed to open");
+        goto cleanup;
+    }
+
+    int fd_resname = open(resname,O_WRONLY);
+    if(fd_resname == -1){
+        perror("Failed to open");
+        close(fd_reqname);
+        goto cleanup;
+    }
+    char response[1 + sizeof(size_t)+ sizeof(size_t) + sizeof(size_t) + sizeof(double)];
+    response[0] = 0;
+    memcpy(response + 1, &servers,sizeof(servers));
+    memcpy(response + 1 + sizeof(size_t), &ram, sizeof(ram));
+    memcpy(response + 1 + 2*sizeof(size_t), &disk, sizeof(disk));
+    memcpy(response + 1 + 3*sizeof(size_t), &cpu, sizeof(cpu));
+    
+    int write_response = write_all(fd_resname, response,sizeof(response));
+    if(write_response == -1){
+        fprintf(stderr,"Failed to write\n");
+        close(fd_reqname);
+        close(fd_resname);
+        goto cleanup;
+    }
+
+    close(fd_reqname);
+    close(fd_resname);
+
     result = 0;
     
 

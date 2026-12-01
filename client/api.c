@@ -1,0 +1,225 @@
+#include <fcntl.h>
+#include <stdio.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <stdlib.h>
+#include <unistd.h>
+#include <stdint.h>
+#include <time.h>
+#include <errno.h>
+#include "api.h"
+#include "parser.h"
+#include "filesystem.h"
+
+void pretty_print_cloud_specs(size_t num_servers, size_t ram, size_t disk, double cpus) {
+    printf("╔══════════════════════════════════════════╗\n");
+    printf("║         CloudIST - Connected!            ║\n");
+    printf("╠══════════════════════════════════════════╣\n");
+    printf("║                                          ║\n");
+    printf("║  Servers       : %-24zu║\n", num_servers);
+    printf("║  RAM / Server  : %-24zu║\n", ram);
+    printf("║  Disk / Server : %-24zu║\n", disk);
+    printf("║  CPUs / Server : %-24.2f║\n", cpus);
+    printf("║                                          ║\n");
+    printf("╚══════════════════════════════════════════╝\n");
+    printf("\n");
+}
+
+char *convert_vm_state_to_string(VMState state) {
+    switch (state) {
+        case VM_STATE_RESERVED:   return "RESERVED";
+        case VM_STATE_RUNNING:    return "RUNNING";
+        case VM_STATE_TERMINATED: return "TERMINATED";
+        default:                  return "UNKNOWN";
+    }
+}
+
+void print_vm(char * vm_id, char * vm_type_id, size_t server_id, char vm_state) {
+    printf("VM ID : %s | VM Type: %s | Server ID: %zu | State: %s\n",
+                vm_id,
+                vm_type_id,
+                server_id,
+                convert_vm_state_to_string((VMState) vm_state));
+}
+
+int cloudIst_connect(char const* req_pipe_path, char const* resp_pipe_path, char const* server_pipe_path, unsigned int client_id) {
+    
+    //TODO: create pipes and connect to the server through the server_pipe_path
+    if(strlen(req_pipe_path) >= MAX_PIPE_PATH_LENGTH || strlen(resp_pipe_path) >= MAX_PIPE_PATH_LENGTH){
+        fprintf(stderr,"Failed to connect\n");
+        return 1;
+    }
+    if(unlink(req_pipe_path) && errno != ENOENT){
+        perror("Failed");
+        return 1;
+    }
+    if(mkfifo(req_pipe_path,0640) == -1){
+        perror("failed to create fifo");
+        return 1;
+    }
+    if(unlink(resp_pipe_path) && errno != ENOENT){
+        perror("failed");
+        return 1;
+    }
+    if(mkfifo(resp_pipe_path,0640)== -1){
+        perror("failed to create fifo");
+        return 1;
+    }
+    char request[1 + MAX_PIPE_PATH_LENGTH + MAX_PIPE_PATH_LENGTH + sizeof(unsigned int)];
+    memset(request,0,sizeof(request));
+    request[0] = CONNECT;
+    memcpy(request + 1, req_pipe_path, strlen(req_pipe_path));
+    memcpy(request + 1 + MAX_PIPE_PATH_LENGTH,resp_pipe_path, strlen(resp_pipe_path));
+    memcpy(request + 1 + 2*MAX_PIPE_PATH_LENGTH, &client_id, sizeof(client_id));
+    int fd_server = open(server_pipe_path,O_WRONLY);
+    if(fd_server == -1){
+        perror("failed to open");
+        return 1;
+    }
+
+    int server_write = write_all(fd_server,request,sizeof(request));
+    if(server_write == -1){
+        fprintf(stderr,"Failed to write\n");
+        close(fd_server);
+        return 1;
+    }
+    close(fd_server);
+    int fd_req_pipe = open(req_pipe_path,O_WRONLY);
+    if(fd_req_pipe == -1){
+        perror("Failed to open");
+        return 1;
+    }
+
+    int fd_res_pipe = open(resp_pipe_path,O_RDONLY);
+    if(fd_res_pipe == -1){
+        perror("Failed to open");
+        close(fd_req_pipe);
+        return 1;
+    }
+    char response[1 + 3*sizeof(size_t) + sizeof(double)];
+    int read_response = read_all(fd_res_pipe,response,sizeof(response));
+    if(read_response != 1){
+        fprintf(stderr,"Failed to read\n");
+        close(fd_req_pipe);
+        close(fd_res_pipe);
+        return 1;
+    }
+    // TODO: These values should be initialized with data received from the server
+    size_t num_servers = 0, ram = 0, disk = 0;
+    double cpus = 0.0;
+    if(response[0] != 0 ){
+        fprintf(stderr,"Server refused connection\n");
+        close(fd_req_pipe);
+        close(fd_res_pipe);
+        return 1;
+    }
+    memcpy(&num_servers,response + 1, sizeof(size_t));
+    memcpy(&ram, response + 1 + sizeof(size_t), sizeof(size_t));
+    memcpy(&disk, response + 1 + 2*sizeof(size_t), sizeof(size_t));
+    memcpy(&cpus, response + 1 + 3*sizeof(size_t), sizeof(double));
+    close(fd_req_pipe);
+    close(fd_res_pipe);
+    //Print server's specifications to stdout
+    pretty_print_cloud_specs(num_servers, ram, disk, cpus);
+    return 0;
+}
+
+
+int cloudIst_disconnect(void){
+    //TODO close pipes
+    printf("Implement me pls\n");
+    return 0;
+}
+
+int cloudIst_define(VMType vm_type) {
+    (void) vm_type;
+    //TODO: send define command to the server (through the request pipe) and wait for the response (through the response pipe)
+    printf("Implement me pls\n");
+    return 0;
+}
+
+int cloudIst_reserve(Reservation reservation) {
+    (void) reservation;
+    //TODO: send reserve command to the server (through the request pipe) and wait for the response (through the response pipe)
+    printf("Implement me pls\n");
+    return 0;
+}
+
+int cloudIst_run(char *reservation_id) {
+    (void) reservation_id;
+    //TODO: send run/arranca command to the server (through the request pipe) and wait for the response (through the response pipe)
+    printf("Implement me pls\n");
+    return 0;
+}
+
+int cloudIst_list_vms() {
+    //TODO: send List command to the server (through the request pipe) and wait for the response (through the response pipe)
+    printf("Implement me pls\n");
+
+    //TODO: dont forget to print output to stdout using the format from function print_vm()
+    return 0;
+}
+
+
+int send_command(ParsedCommand *cmd) {
+
+    switch (cmd->type) {
+        case CMD_DEFINE:
+            if (cloudIst_define(cmd->data.vmtype)) {
+                fprintf(stderr, "Error defining VM type %s\n", cmd->data.vmtype.id);
+            } else {
+                fprintf(stdout, "Defined VM %s\n", cmd->data.vmtype.id);
+            }
+            break;
+
+        case CMD_RESERVE:
+            if (cloudIst_reserve(cmd->data.reservation)) {
+                fprintf(stderr, "Error making reservation %s\n", cmd->data.reservation.id);
+            } else {
+                fprintf(stdout, "Reserved %s\n", cmd->data.reservation.id);
+            }
+            break;
+
+        case CMD_EXECUTE:
+            if (cloudIst_run(cmd->data.id)) {
+                fprintf(stderr, "Failed to execute reservation %s.\n", cmd->data.id);
+            } else {
+                printf("Running reservation %s\n", cmd->data.id);
+            }
+            break;
+
+        case CMD_LIST:
+            if (cloudIst_list_vms()) {
+                fprintf(stderr, "Failed to list VMs.\n");
+            } else {
+                printf("show list");
+            }
+            break;
+
+        case CMD_WAIT:
+            if (cmd->data.delay > 0) {
+                printf("Waiting...\n");
+                struct timespec delay = {
+                    .tv_sec = (time_t)(cmd->data.delay / 1000U),
+                    .tv_nsec = (long)(cmd->data.delay % 1000U) * 1000000L
+                };
+                nanosleep(&delay, NULL);
+            }
+            break;
+            
+        case CMD_EMPTY:
+            break;
+
+        case CMD_HELP: 
+            break;
+
+        case CMD_INVALID:
+            return 1;
+
+        case EOC:
+            return 1;
+
+    }
+
+    return 0;
+}
