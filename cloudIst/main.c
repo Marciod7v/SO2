@@ -1,12 +1,15 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <unistd.h>
+#include <string.h>
+#include <fcntl.h>
 
 #include "parser.h"
 #include "datacenter.h"
 #include "../common/constants.h"
 #include "../common/filesystem.h"
-
+#include <sys/stat.h>
+#include <errno.h>
 int main(int argc, char **argv){
     DataCenter dc;
     if(datacenter_init(&dc)) {
@@ -15,7 +18,7 @@ int main(int argc, char **argv){
 
     int result = 1;
     if (argc != 8 ) {
-        fprintf(stderr, "Usage: %s <servers> <ram> <disk> <cpus> <num_cores> <input_dir> <num_workers>\n", argv[0]);
+        fprintf(stderr, "Usage: %s <servers> <ram> <disk> <cpus> <num_cores> <max_clients> <fifo_registry>\n", argv[0]);
         goto cleanup;
      }
 
@@ -24,24 +27,24 @@ int main(int argc, char **argv){
     size_t disk;
     double cpu;
     size_t num_cores;
-    size_t num_workers;
-    char * input_path;
+    size_t max_clients;
+    char * fifoRegistry;
 
     if (parse_size_t_arg(argv[1], &servers) != 0 ||
             parse_size_t_arg(argv[2], &ram) != 0 ||
             parse_size_t_arg(argv[3], &disk) != 0 ||
             parse_double_arg(argv[4], &cpu) != 0 ||
             parse_size_t_arg(argv[5], &num_cores) != 0 ||
-            parse_size_t_arg(argv[7], &num_workers) != 0 ||
-            num_cores == 0 || num_workers == 0) {
+            parse_size_t_arg(argv[6], &max_clients) != 0 ||
+            num_cores == 0 || max_clients == 0) {
         fprintf(stderr, "Invalid command line arguments.\n");
         goto cleanup;
     }
 
-    input_path = argv[6];
+    fifoRegistry = argv[7];
 
-    if (!path_exists(input_path)) {
-        fprintf(stderr, "Invalid input path.\n");
+    if (strlen(fifoRegistry) >= MAX_PIPE_PATH_LENGTH) {
+        fprintf(stderr, "Invalid pipe size.\n");
         goto cleanup;
     }
 
@@ -51,12 +54,50 @@ int main(int argc, char **argv){
     .cpu = cpu
     };
 
-    if(datacenter_run(&dc, servers, &resources, input_path, num_workers, num_cores) != 0){
+    if(datacenter_configure(&dc, servers, &resources,num_cores) != 0){
         fprintf(stderr, "Failed to configure Data Center.\n");
         goto cleanup;
     }
+    // remover o resto do fifo da ultima utilização
+    // não é erro se falhar
+    if(unlink(fifoRegistry) && errno != ENOENT){
+        perror("Failed to unlink");
+        goto cleanup;
+    }
+    //criar novo fifo onde os clientes mandam os connect requests
+    //permissão 0640 para ler e escrever o grupo so lê
+    if(mkfifo(fifoRegistry,0640) == -1){
+        perror("Failed to make fifo");
+        goto cleanup;
+    }
+    printf("Process has started\n");
+    // abrir e ler a fifo e caso de falha bloqueia
+    int fd_fifo = open(fifoRegistry, O_RDONLY);
+    if(fd_fifo == -1){
+        perror("Failed to open");
+        goto cleanup;
+    }
+    // connect request : op | request pipe name | response pipe name | client_id
+    char request[1 + MAX_PIPE_PATH_LENGTH + MAX_PIPE_PATH_LENGTH + sizeof(unsigned int) ]; // aqui garda o opcode, name reques, name response, client id
+    //leitura caso seja diferente de 1 erro
+    int read_result = read_all(fd_fifo, request, sizeof(request));
+    if(read_result != 1 ){
+        fprintf(stderr,"Failed to read\n");
+        close(fd_fifo);
+        goto cleanup;
+    }
+    // apanhar os argumentos do connect e imprimir por enqaunto
+    char rqname[MAX_PIPE_PATH_LENGTH];
+    char resname[MAX_PIPE_PATH_LENGTH];
+    unsigned client_id;
+    memcpy(rqname, request + 1, MAX_PIPE_PATH_LENGTH);
+    memcpy(resname,request + 1 + MAX_PIPE_PATH_LENGTH, MAX_PIPE_PATH_LENGTH);
+    memcpy(&client_id, request + 1 + 2*MAX_PIPE_PATH_LENGTH, sizeof(unsigned int));
+    printf("%d %s %s %u\n",request[0], rqname, resname, client_id);
 
+    close(fd_fifo);
     result = 0;
+    
 
 cleanup:
     // Stop the waiter and release Data Center resources on every exit path.

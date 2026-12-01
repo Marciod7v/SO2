@@ -69,7 +69,7 @@ void datacenter_destroy(DataCenter *dc);
  * @return 0 on success.
  * @return 1 on error.
  */
-int datacenter_run(DataCenter *dc, size_t num_servers, Resources *resources, char * input_dir, size_t num_workers, size_t local_cores);
+int datacenter_configure(DataCenter *dc, size_t num_servers, Resources *resources, size_t local_cores);
 
 /**
  * Defines a VM for the Data Center

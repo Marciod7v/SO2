@@ -10,10 +10,8 @@
 #include <fcntl.h>
 #include <sys/wait.h>
 #include <sys/types.h>
-#include <dirent.h>
 #include <unistd.h>
 
-#include "parser.h"
 
 
 static pthread_mutex_t print_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -115,219 +113,8 @@ void datacenter_destroy(DataCenter *dc) {
   pthread_mutex_destroy(&dc->lock);
 }
 
-static int process_config_file(DataCenter *dc, char * config_path) {
-  int config_fd = open(config_path, O_RDONLY);
-  if(config_fd == -1) {
-    fprintf(stderr, "Cannot open %s config file\n", config_path);
-    return 1;
-  }
 
-  int is_reservation_pending = 0;
-  
-  while(1) {
-    switch (get_next_command(config_fd)) {
-      case CMD_DEFINE: {
-          VMType vmtype;
-
-          if (parse_define(config_fd, &vmtype) != 0) {
-              fprintf(stderr, "Invalid define command.\n");
-              continue;
-          }
-
-          if(datacenter_define_VM(dc, &vmtype) != 0){
-              fprintf(stderr, "Failed to define VM.\n");
-              return 1;
-          }
-
-          datacenter_printf("VM successfully defined!\n");
-
-          break;
-      }
-
-      case CMD_RESERVE: {
-          Reservation reservation = {0};
-
-          size_t num_items = parse_reserve(config_fd, &reservation, MAX_RESERVATIONS_ITEMS);
-
-          if(is_reservation_pending) {
-              fprintf(stderr, "Only one reserveation allowed per .conf file.\n");
-              continue;
-          }
-
-          if (num_items == 0) {
-              fprintf(stderr, "Invalid reserve command. See H (help) for usage.\n");
-              continue;
-          }
-
-          if (datacenter_reserve(dc, &reservation) != 0) {
-              fprintf(stderr, "Failed to reserve VMs.\n");
-              return 1;
-          }
-
-          is_reservation_pending = 1;
-
-          datacenter_printf("Reservation made successfully!\n");
-
-          break;
-      }
-
-      case CMD_EXECUTE:
-        char id[MAX_STRING_SIZE];
-
-        if(!is_reservation_pending) {
-              fprintf(stderr, "No reservation pending execution.\n");
-              continue;
-        }
-
-        if(parse_execute(config_fd, id) != 0){
-            fprintf(stderr, "Invalid execute command. See H (help) for usage.\n");
-            continue;
-        }
-
-        if (datacenter_execute(dc, id) != 0) {
-            fprintf(stderr, "Failed to execute reservation.\n");
-            continue;
-        }
-
-        datacenter_printf("Finished reservation execution!\n");
-
-        break;
-
-      case CMD_LIST:
-          if (datacenter_list(dc) != 0) {
-              fprintf(stderr, "Failed to list VMs.\n");
-              continue;
-          }
-
-          break;
-
-      case CMD_WAIT:
-          unsigned int delay;
-
-          if(parse_wait(config_fd, &delay) != 0){
-              fprintf(stderr, "Invalid wait command. See H (help) for usage.\n");
-              continue;
-          }
-
-          datacenter_wait(delay);
-          break;
-
-      case CMD_INVALID:
-          fprintf(stderr, "Invalid Command. See H (help) for usage.\n");
-          break;
-
-      case EOC:
-        return 0;
-
-      case CMD_EMPTY:
-        continue;
-
-      default: 
-          datacenter_printf("Invalid command.\n");
-          return 1;
-    }
-  }
-}
-
-struct config_queue {
-    DataCenter * dc;
-    const char * input_dir;
-    struct dirent ** entries;
-    int num_entries;
-    int next;
-    pthread_mutex_t lock;
-};
-
-static void * datacenter_config_consumer_thread(void * arg) {
-  struct config_queue * queue = (struct config_queue*) arg;
-  size_t input_f_size = strlen(queue->input_dir);
-
-  while(1) {
-    pthread_mutex_lock(&queue->lock);
-    if(queue->next >= queue->num_entries) {
-      pthread_mutex_unlock(&queue->lock);
-      break;
-    }
-    int i = queue->next++;
-    pthread_mutex_unlock(&queue->lock);
-
-    size_t f_size = strlen(queue->entries[i]->d_name);
-    size_t filename_size = input_f_size + 1 + f_size + 1;
-    char *config_path = malloc(filename_size);
-
-    snprintf(config_path, filename_size, "%s/%s", queue->input_dir, queue->entries[i]->d_name);
-
-    if(process_config_file(queue->dc, config_path)) {
-      fprintf(stderr, "Invalid config file %s!\n", config_path);
-    }
-
-    free(config_path);
-  }
-
-  return NULL;
-}
-
-static int is_config_file(const struct dirent *dent) {
-    size_t f_size = strlen(dent->d_name);
-
-    if(f_size < 5)
-        return 0;
-
-    return strcmp(dent->d_name + (f_size-5), ".conf") == 0;
-}
-
-static int datacenter_process_all_config_files(DataCenter * dc, char * input_dir, size_t num_workers) {
-    struct dirent **entries;
-    int ret = 0;
-
-    int num_entries = scandir(input_dir, &entries, is_config_file, alphasort);
-
-    if(num_entries < 0) {
-        fprintf(stderr, "Invalid input directory.\n");
-        return 1;
-    }
-
-    struct config_queue queue = {
-        .dc = dc,
-        .input_dir = input_dir,
-        .entries = entries,
-        .num_entries = num_entries,
-        .next = 0,
-    };
-    pthread_mutex_init(&queue.lock, NULL);
-
-    if(num_workers > (size_t) num_entries)
-        num_workers = (size_t) num_entries;
-
-    pthread_t pids[num_workers > 0 ? num_workers : 1];
-    size_t num_threads = 0;
-
-    for(; num_threads < num_workers; num_threads++) {
-        if(pthread_create(pids+num_threads, NULL, datacenter_config_consumer_thread, (void*) &queue)) {
-          fprintf(stderr, "Failed to create config parsing threads.\n");
-          ret = 1;
-          break;
-        }
-    }
-
-    if(num_threads == 0)
-        datacenter_config_consumer_thread(&queue);
-
-    for(size_t j = 0; j < num_threads; j++) {
-        pthread_join(pids[j], NULL);
-    }
-
-    pthread_mutex_destroy(&queue.lock);
-
-    for (int i = 0; i < num_entries; i++) {
-        free(entries[i]);
-    }
-    free(entries);
-
-    return ret;
-}
-
-int datacenter_run(DataCenter *dc, size_t num_servers, Resources *resources, char * input_dir, size_t num_workers, size_t local_cores) {
+int datacenter_configure(DataCenter *dc, size_t num_servers, Resources *resources, size_t local_cores) {
   if (num_servers == 0 || resources->ram == 0 || resources->disk == 0 || resources->cpu <= 0.0) {
     fprintf(stderr, "Invalid configuration values.\n");
     return 1;
@@ -349,11 +136,6 @@ int datacenter_run(DataCenter *dc, size_t num_servers, Resources *resources, cha
 
   dc->num_servers = num_servers;
   dc->local_cores = local_cores;
-
-  if(datacenter_process_all_config_files(dc, input_dir, num_workers)) {
-    fprintf(stderr, "Failed to parse all config files.\n");
-    return 1;
-  }
 
   return 0;
 }
