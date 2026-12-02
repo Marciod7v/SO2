@@ -11,6 +11,11 @@
 #include "parser.h"
 #include "filesystem.h"
 
+static int fd_req_pipe;
+static int fd_res_pipe;
+static char req_name[MAX_PIPE_PATH_LENGTH];
+static char res_name[MAX_PIPE_PATH_LENGTH];
+
 void pretty_print_cloud_specs(size_t num_servers, size_t ram, size_t disk, double cpus) {
     printf("╔══════════════════════════════════════════╗\n");
     printf("║         CloudIST - Connected!            ║\n");
@@ -84,13 +89,14 @@ int cloudIst_connect(char const* req_pipe_path, char const* resp_pipe_path, char
         return 1;
     }
     close(fd_server);
-    int fd_req_pipe = open(req_pipe_path,O_WRONLY);
+
+    fd_req_pipe = open(req_pipe_path,O_WRONLY);
     if(fd_req_pipe == -1){
         perror("Failed to open");
         return 1;
     }
 
-    int fd_res_pipe = open(resp_pipe_path,O_RDONLY);
+    fd_res_pipe = open(resp_pipe_path,O_RDONLY);
     if(fd_res_pipe == -1){
         perror("Failed to open");
         close(fd_req_pipe);
@@ -117,8 +123,8 @@ int cloudIst_connect(char const* req_pipe_path, char const* resp_pipe_path, char
     memcpy(&ram, response + 1 + sizeof(size_t), sizeof(size_t));
     memcpy(&disk, response + 1 + 2*sizeof(size_t), sizeof(size_t));
     memcpy(&cpus, response + 1 + 3*sizeof(size_t), sizeof(double));
-    close(fd_req_pipe);
-    close(fd_res_pipe);
+    strcpy(req_name,req_pipe_path);
+    strcpy(res_name,resp_pipe_path);
     //Print server's specifications to stdout
     pretty_print_cloud_specs(num_servers, ram, disk, cpus);
     return 0;
@@ -126,9 +132,26 @@ int cloudIst_connect(char const* req_pipe_path, char const* resp_pipe_path, char
 
 
 int cloudIst_disconnect(void){
-    //TODO close pipes
-    printf("Implement me pls\n");
-    return 0;
+    //close pipes
+    char disconnect = DISCONNECT;
+    int ret = 0;
+    int write_dis = write_all(fd_req_pipe,&disconnect,sizeof(disconnect));
+    if (write_dis == -1){
+        fprintf(stderr,"Failed to disconnect\n");
+        ret = 1;
+    }
+    close(fd_req_pipe);
+    close(fd_res_pipe);
+    
+    if(unlink(req_name) && errno != ENOENT){
+        perror("Failed to unlink");
+        ret = 1;
+    }
+    if(unlink(res_name) && errno != ENOENT){
+        perror("Failed to unlink");
+        ret = 1;
+    }
+    return ret;
 }
 
 int cloudIst_define(VMType vm_type) {

@@ -10,7 +10,7 @@
 #include "../common/filesystem.h"
 #include <sys/stat.h>
 #include <errno.h>
-
+#include"../common/protocol.h"
 
 int main(int argc, char **argv){
     DataCenter dc;
@@ -125,7 +125,18 @@ int main(int argc, char **argv){
         close(fd_resname);
         goto cleanup;
     }
+    char op;
+    while (1){
+        int ler_op = read_all(fd_reqname,&op,sizeof(op));
+        if(ler_op != 1){
+            fprintf(stderr,"Failed to read");
+            close(fd_reqname);
+            close(fd_resname);
+            goto cleanup;
 
+        }
+        if (ler_op == DISCONNECT) break;
+    }
     close(fd_reqname);
     close(fd_resname);
 
