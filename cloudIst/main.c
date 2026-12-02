@@ -126,17 +126,56 @@ int main(int argc, char **argv){
         goto cleanup;
     }
     char op;
-    while (1){
+    int running = 1;
+    while (running){
         int ler_op = read_all(fd_reqname,&op,sizeof(op));
         if(ler_op != 1){
-            fprintf(stderr,"Failed to read");
+            fprintf(stderr,"Failed to read\n");
             close(fd_reqname);
             close(fd_resname);
-            goto cleanup;
+            result = 1;
+            running = 0;
+            break;
 
         }
-        if (ler_op == DISCONNECT) break;
+        switch(op)
+        {
+        case DISCONNECT:
+            running = 0;
+            break;
+        case DEFINE:{
+            char resto[ MAX_STRING_SIZE + MAX_PATH_SIZE + MAX_PATH_SIZE + sizeof(size_t) + sizeof(size_t) + sizeof(double)];
+            int read_define = read_all(fd_reqname,resto,sizeof(resto));
+            if(read_define != 1){
+                running = 0;
+                break;
+            }
+            VMType vm;
+            memset(&vm,0,sizeof(vm));
+
+            memcpy(vm.id,resto,MAX_STRING_SIZE);
+            memcpy(vm.input_folder, resto + MAX_STRING_SIZE, MAX_PATH_SIZE);
+            memcpy(vm.exec_path, resto + MAX_STRING_SIZE + MAX_PATH_SIZE, MAX_PATH_SIZE);
+            memcpy(&vm.required.ram, resto + MAX_STRING_SIZE + 2*MAX_PATH_SIZE, sizeof(size_t));
+            memcpy(&vm.required.disk, resto + MAX_STRING_SIZE + 2*MAX_PATH_SIZE + sizeof(size_t), sizeof(size_t));
+            memcpy(&vm.required.cpu, resto + MAX_STRING_SIZE + 2*MAX_PATH_SIZE + sizeof(size_t) + sizeof(size_t),sizeof(double));
+            int define_result = datacenter_define_VM(&dc,&vm);
+            char resultado = 0;
+            if( define_result != 0){
+                resultado = 1;
+            }
+            int res_write = write_all(fd_resname,&resultado,sizeof(resultado));
+            if(res_write == -1){
+                running = 0;
+                break;
+            }
+            break;
+        }
+        default:
+            break;
+        }
     }
+
     close(fd_reqname);
     close(fd_resname);
 

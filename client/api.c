@@ -142,7 +142,7 @@ int cloudIst_disconnect(void){
     }
     close(fd_req_pipe);
     close(fd_res_pipe);
-    
+
     if(unlink(req_name) && errno != ENOENT){
         perror("Failed to unlink");
         ret = 1;
@@ -155,9 +155,30 @@ int cloudIst_disconnect(void){
 }
 
 int cloudIst_define(VMType vm_type) {
-    (void) vm_type;
-    //TODO: send define command to the server (through the request pipe) and wait for the response (through the response pipe)
-    printf("Implement me pls\n");
+    
+    char request[1 + MAX_STRING_SIZE + MAX_PATH_SIZE + MAX_PATH_SIZE + sizeof(size_t) + sizeof(size_t) + sizeof(double)];
+    memset(request,0,sizeof(request));
+    request[0] = DEFINE;
+    memcpy(request + 1, vm_type.id, strlen(vm_type.id));
+    memcpy(request + 1 + MAX_STRING_SIZE, vm_type.input_folder,  strlen(vm_type.input_folder));
+    memcpy(request + 1 + MAX_STRING_SIZE + MAX_PATH_SIZE, vm_type.exec_path, strlen(vm_type.exec_path));
+    memcpy(request + 1 + MAX_STRING_SIZE + 2*MAX_PATH_SIZE, &vm_type.required.ram, sizeof(vm_type.required.ram));
+    memcpy(request + 1 + MAX_STRING_SIZE + 2*MAX_PATH_SIZE + sizeof(size_t), &vm_type.required.disk, sizeof(vm_type.required.disk));
+    memcpy(request + 1 + MAX_STRING_SIZE + 2*MAX_PATH_SIZE + sizeof(size_t) + sizeof(size_t), &vm_type.required.cpu, sizeof(vm_type.required.cpu));
+    int write_vm = write_all(fd_req_pipe,request,sizeof(request));
+    if(write_vm == -1){
+        fprintf(stderr,"Failed to write\n");
+        return 1;
+    }
+    char resultado;
+    int read_vm = read_all(fd_res_pipe,&resultado,sizeof(resultado));
+    if(read_vm != 1){
+        fprintf(stderr,"Failed to read\n");
+        return 1;
+    }
+    if(resultado != 0 ){
+        return 1;
+    }
     return 0;
 }
 
