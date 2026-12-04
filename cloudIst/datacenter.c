@@ -172,8 +172,8 @@ int datacenter_define_VM(DataCenter *dc, VMType *type){
 }
 
 int datacenter_reserve(DataCenter *dc, Reservation *reservation) {
-    if(reservation_validate(dc, reservation)) {
-        return 1;
+    if(reservation_validate(dc, reservation)) {  
+      return 1;
     }
 
     while(1) {

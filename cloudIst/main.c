@@ -125,15 +125,14 @@ int main(int argc, char **argv){
         close(fd_resname);
         goto cleanup;
     }
+    //(void) int has_reservation = 0;
+    char my_res[MAX_STRING_SIZE];
+    memset(my_res, 0, sizeof(my_res));
     char op;
     int running = 1;
     while (running){
         int ler_op = read_all(fd_reqname,&op,sizeof(op));
         if(ler_op != 1){
-            fprintf(stderr,"Failed to read\n");
-            close(fd_reqname);
-            close(fd_resname);
-            result = 1;
             running = 0;
             break;
 
@@ -168,6 +167,125 @@ int main(int argc, char **argv){
             if(res_write == -1){
                 running = 0;
                 break;
+            }
+            break;
+        }
+        case RESERVE:{
+            char first_info[MAX_STRING_SIZE + sizeof(size_t)];
+            int r = read_all(fd_reqname,first_info,sizeof(first_info));
+            if(r != 1){
+                running = 0;
+                break;
+            }
+            Reservation res;
+            memset(&res, 0 ,sizeof(res));
+            memcpy(res.id, first_info,MAX_STRING_SIZE);
+            memcpy(&res.items_count,first_info + MAX_STRING_SIZE, sizeof(size_t));
+            res.id[MAX_STRING_SIZE -1 ] = '\0';
+            if(res.items_count == 0 || res.items_count > MAX_RESERVATIONS_ITEMS){
+                running = 0;
+                break;
+            }
+            size_t tamanho = res.items_count*(MAX_STRING_SIZE + 2*sizeof(size_t));
+            char second_info[tamanho];
+            r = read_all(fd_reqname,second_info,tamanho);
+            if(r != 1){
+                running = 0;
+                break;
+            }
+            for( size_t i = 0; i < res.items_count; i++){
+                size_t base = i * (MAX_STRING_SIZE + 2*sizeof(size_t));
+                memcpy(res.items[i].vm_type_id, second_info + base, MAX_STRING_SIZE);
+                memcpy(&res.items[i].amount, second_info + base + MAX_STRING_SIZE, sizeof(size_t));
+                memcpy(&res.items[i].server_id, second_info + base + MAX_STRING_SIZE + sizeof(size_t), sizeof(size_t));
+            }
+            int res_result = datacenter_reserve(&dc, &res);
+            char resultado = 0;
+            if(res_result == 0){
+                pthread_mutex_lock(&dc.lock);
+                for(size_t t = 0; t < res.num_vms; t++){
+                    res.vms[t]->client_id = (int)client_id;
+                }
+                pthread_mutex_unlock(&dc.lock);
+            }else{
+                resultado = 1;
+            }
+            int w = write_all(fd_resname,&resultado,sizeof(resultado));
+            if(w == -1){
+                running = 0;
+                break;
+            }
+            break;
+        }
+        case EXE:{
+            char id[MAX_STRING_SIZE];
+
+            int r = read_all(fd_reqname,id, sizeof(id));
+            if(r != 1){
+                running = 0;
+                break;
+            }
+            id[MAX_STRING_SIZE - 1] = '\0';
+            int exe = datacenter_execute(&dc, id);
+            char resultado = 1;
+            if(exe == 0){
+                resultado = 0;
+            }
+            int w = write_all(fd_resname,&resultado,sizeof(resultado));
+            if(w == -1){
+                running = 0;
+                break;
+            }
+            break;
+        }
+        case LIST: {
+            size_t item_size = (MAX_VM_ID_STRING) + MAX_STRING_SIZE + sizeof(int) + sizeof(size_t) + 1;
+
+            pthread_mutex_lock(&dc.lock);
+
+            size_t n = 0;
+            for (size_t s = 0; s < dc.num_servers; s++) {
+                n += dc.servers[s].num_hosted_vms;
+            }
+
+            size_t total = 1 + sizeof(size_t) + n * item_size;
+            char *buf = calloc(1, total);          // já vem a zeros
+            if (buf == NULL) {
+                pthread_mutex_unlock(&dc.lock);
+                char head[1 + sizeof(size_t)];     // resposta de erro: result = 1, num_vms = 0
+                memset(head, 0, sizeof(head));
+                head[0] = 1;
+                if (write_all(fd_resname, head, sizeof(head)) == -1) running = 0;
+                break;
+            }
+
+            buf[0] = 0;                            // result = sucesso
+            memcpy(buf + 1, &n, sizeof(size_t));
+
+            size_t k = 0;
+            for (size_t s = 0; s < dc.num_servers; s++) {
+                for (size_t j = 0; j < dc.servers[s].num_hosted_vms; j++) {
+                    VM *vm = dc.servers[s].hosted_vms[j];
+                    size_t base = 1 + sizeof(size_t) + k * item_size;
+                    int cid = (int)vm->client_id;
+                    size_t sid = vm->server->id;
+                    char st = (char)vm->state;
+
+                    memcpy(buf + base, vm->id, MAX_VM_ID_STRING);
+                    memcpy(buf + base + (MAX_VM_ID_STRING), vm->type->id, MAX_STRING_SIZE);
+                    memcpy(buf + base + (MAX_VM_ID_STRING) + MAX_STRING_SIZE, &cid, sizeof(int));
+                    memcpy(buf + base + (MAX_VM_ID_STRING) + MAX_STRING_SIZE + sizeof(int), &sid, sizeof(size_t));
+                    memcpy(buf + base + (MAX_VM_ID_STRING) + MAX_STRING_SIZE + sizeof(int) + sizeof(size_t), &st, 1);
+                    k++;
+                }
+            }
+
+            pthread_mutex_unlock(&dc.lock);        // lock só durante a cópia
+
+            int w = write_all(fd_resname, buf, total);   // escrita fora do lock
+            free(buf);
+            if (w == -1) {
+                running = 0;
             }
             break;
         }
