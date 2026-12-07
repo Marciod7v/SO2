@@ -247,7 +247,6 @@ static Command char_to_command(char ch){
     case 'Q':
       return EOC;
     default:
-      printf("%c\n", ch);
       return CMD_INVALID;
   }
 }
@@ -349,30 +348,24 @@ int parse_define(int fd, VMType *vm){
   // Parse VM id.
   if(read_string(fd, tmp.id, MAX_STRING_SIZE, &delimiter) != 0 || delimiter != ' '){
     cleanup(fd, delimiter);
-    printf("1\n");
     return 1;
   }
 
   // Parse input folder.
   if(read_string(fd, tmp.input_folder, MAX_PATH_SIZE, &delimiter) != 0 || delimiter != ' '){
     cleanup(fd, delimiter);
-    printf("2\n");
     return 1;
   }
 
   // Parse executable file.
   if(read_string(fd, tmp.exec_path, MAX_PATH_SIZE, &delimiter) != 0 || delimiter != ' '){
     cleanup(fd, delimiter);
-    printf("3\n");
     return 1;
   }
 
   // Parse VM resourcws.
   if(parse_resources(fd, &tmp.required, &delimiter) != 0 || (delimiter != '\n' && delimiter != '\0')) {
     cleanup(fd, delimiter);
-    printf("4\n");
-    printf("%c vm_type id: %s; input_folder: %s; exec_path: %s; ram=%zu disk=%zu cpu=%f", 
-        delimiter, tmp.id, tmp.input_folder, tmp.exec_path, tmp.required.ram, tmp.required.disk, tmp.required.cpu);
     return 1;
   }
 
@@ -380,46 +373,118 @@ int parse_define(int fd, VMType *vm){
   return 0;
 }
 
+// Longest line accepted for a reserve command (id + timeout + 32 triples fit easily).
+#define MAX_LINE_SIZE 4096
+
+// Reads the rest of the current line (without the '\n').
+// Returns 0 on success, 1 if the line does not fit in the buffer.
+static int read_line(int fd, char *buffer, size_t size) {
+  size_t len = 0;
+  char ch;
+  int too_long = 0;
+
+  while (read(fd, &ch, 1) == 1 && ch != '\n') {
+    if (len + 1 < size)
+      buffer[len++] = ch;
+    else
+      too_long = 1;
+  }
+
+  buffer[len] = '\0';
+  return too_long;
+}
+
+// Splits a line in words separated by spaces (changes the line).
+static size_t split_words(char *line, char **words, size_t max_words) {
+  size_t count = 0;
+  char *save = NULL;
+
+  for (char *w = strtok_r(line, " ", &save); w != NULL; w = strtok_r(NULL, " ", &save)) {
+    if (count == max_words)
+      return max_words + 1; // too many words
+    words[count++] = w;
+  }
+
+  return count;
+}
+
+static int is_number(const char *word, size_t *value) {
+  return parse_size_t_arg(word, value) == 0;
+}
+
+/*
+ * R <ID> <TIMEOUT> [<TYPE> <AMOUNT> <SERVER>]+
+ *
+ * The statement does not say where <TIMEOUT> goes, so it is accepted right
+ * after the id (documented form) and also at the end of the line. Without
+ * it, there is no time limit (timeout = 0).
+ */
 size_t parse_reserve(int fd, Reservation *reservation, size_t max_pairs){
-  char delimiter;
+  char line[MAX_LINE_SIZE];
+  char *words[1 + 1 + 3 * MAX_RESERVATIONS_ITEMS];
   Reservation tmp = {0};
 
-  // Parse reservation id
-  if(read_string(fd, tmp.id, MAX_STRING_SIZE, &delimiter) != 0 || delimiter != ' '){
-    cleanup(fd, delimiter);
+  if (read_line(fd, line, sizeof(line)) != 0)
+    return 0;
+
+  size_t n = split_words(line, words, sizeof(words) / sizeof(words[0]));
+
+  if (n < 4 || n > sizeof(words) / sizeof(words[0]))
+    return 0;
+
+  if (strlen(words[0]) >= MAX_STRING_SIZE)
+    return 0;
+
+  strcpy(tmp.id, words[0]);
+
+  // Where do the triples start, and where is the timeout?
+  size_t first_triple = 1;
+  size_t timeout_index = n; // n = there is no timeout
+  size_t value;
+
+  if ((n - 1) % 3 == 1) {
+    // One word more than the triples: the timeout, at the start or at the end.
+    int at_start = is_number(words[1], &value);
+
+    for (size_t i = 2; at_start && i + 2 < n; i += 3)
+      at_start = is_number(words[i + 1], &value) && is_number(words[i + 2], &value);
+
+    if (at_start) {
+      timeout_index = 1;
+      first_triple = 2;
+    } else {
+      timeout_index = n - 1;
+    }
+  } else if ((n - 1) % 3 != 0) {
     return 0;
   }
 
-  // Parse VM type and Number of VMs being reserved pairs.
-  tmp.items_count = 0;
-  while(tmp.items_count < max_pairs){
-    if(read_string(fd, tmp.items[tmp.items_count].vm_type_id, MAX_STRING_SIZE, &delimiter) != 0 || delimiter != ' '){
-      cleanup(fd, delimiter);
+  if (timeout_index < n) {
+    if (!is_number(words[timeout_index], &value) || value > UINT_MAX)
       return 0;
-    }
 
-    if(read_size_t(fd, &tmp.items[tmp.items_count].amount, &delimiter) != 0){
-      cleanup(fd, delimiter);
+    tmp.timeout = (unsigned int)value;
+  }
+
+  size_t end = (timeout_index == n - 1) ? n - 1 : n; // the triples end here
+
+  for (size_t i = first_triple; i + 3 <= end; i += 3) {
+    if (tmp.items_count == max_pairs)
       return 0;
-    }
 
-    if(read_size_t(fd, &tmp.items[tmp.items_count].server_id, &delimiter) != 0){
-      cleanup(fd, delimiter);
+    ReservationItem *item = &tmp.items[tmp.items_count];
+
+    if (strlen(words[i]) >= MAX_STRING_SIZE ||
+        !is_number(words[i + 1], &item->amount) ||
+        !is_number(words[i + 2], &item->server_id))
       return 0;
-    }
 
+    strcpy(item->vm_type_id, words[i]);
     tmp.items_count++;
-
-    // Check if pairs ended.
-    if(delimiter == '\n' || delimiter == '\0'){
-      break;
-    }
   }
 
-  if (tmp.items_count == max_pairs && delimiter != '\n' && delimiter != '\0') {
-    cleanup(fd, delimiter);
+  if (tmp.items_count == 0)
     return 0;
-  }
 
   *reservation = tmp;
   return reservation->items_count;
@@ -496,8 +561,9 @@ void parse_cmd(int fd, ParsedCommand* cmd) {
         " > D <TIPO_VM> <DIR_INPUTS> <CAMINHO_EXEC> <RAM> <DISCO> <VCPU>\n"
         "    Define a VM type and its required resources.\n"
         "\n"
-        " > R <ID_RESERVA> [<TIPO_VM> <QTD> <ID_SERVIDOR>]+\n"
-        "    Reserve one or more VMs on the specified servers.\n"    
+        " > R <ID_RESERVA> <TIMEOUT> [<TIPO_VM> <QTD> <ID_SERVIDOR>]+\n"
+        "    Reserve one or more VMs on the specified servers. TIMEOUT is the maximum\n"
+        "    time (seconds) the VMs may run; 0 means no limit.\n"
         "\n"
         " > A <ID_RESERVA>\n"
         "    Start all VMs belonging to a reservation.\n"

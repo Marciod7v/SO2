@@ -12,9 +12,34 @@
 
 void run_commands(int);
 
+// SIGUSR1: the server killed our VMs because the reservation timed out.
+// Only async-signal-safe calls are used here.
+static void on_timeout_signal(int sig) {
+    (void) sig;
+
+    static const char msg[] = "Error: the reservation exceeded its time limit and the VMs were terminated. Disconnecting.\n";
+    ssize_t ignored = write(STDERR_FILENO, msg, sizeof(msg) - 1);
+    (void) ignored;
+
+    cloudIst_emergency_disconnect();
+    _exit(1);
+}
+
 int main(int argc, char **argv){
     if (argc != 5 && argc != 6) {
         fprintf(stderr, "Usage: %s <client_id> <request_pipe_path> <response_pipe_path> <register_pipe_path> [.conf_file]\n", argv[0]);
+        return 1;
+    }
+
+    // Line buffered, so nothing already printed is lost if the SIGUSR1 handler ends the program.
+    setvbuf(stdout, NULL, _IOLBF, 0);
+
+    struct sigaction action;
+    memset(&action, 0, sizeof(action));
+    action.sa_handler = on_timeout_signal;
+    sigemptyset(&action.sa_mask);
+    if (sigaction(SIGUSR1, &action, NULL) != 0) {
+        perror("Failed to set the SIGUSR1 handler");
         return 1;
     }
 
