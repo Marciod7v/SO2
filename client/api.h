@@ -6,18 +6,6 @@
 #include "common.h"
 #include "parser.h"
 
-// Opcodes for client-server communication
-typedef enum {
-  CONNECT = 1,
-  DISCONNECT = 2,
-  DEFINE = 3,
-  RESERVE = 4,
-  EXE = 5,
-  LIST = 6,
-  NOOP = 7
-} Opcode;
-
-
 /// Connects to an CloudIst server.
 /// @param req_pipe_path Path to the name pipe to be created for requests.
 /// @param resp_pipe_path Path to the name pipe to be created for responses.
@@ -49,6 +37,10 @@ int cloudIst_run(char* reservation_id);
 /// lists all the vms of the client that are associated to reservations 
 /// @return 0 if the reservation was started succefully, 1 otherwise.
 int cloudIst_list_vms();
+
+/// Used by the SIGUSR1 handler: tells the server we are leaving and releases
+/// the pipes, using only async-signal-safe calls (write, close, unlink).
+void cloudIst_emergency_disconnect(void);
 
 /// Send the command cmd to the server
 /// @param cmd The command after being parsed
