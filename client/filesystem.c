@@ -51,9 +51,10 @@ int read_all(int fd, void *buffer, size_t size) {
 
   size_t bytes_read = 0;
   while (bytes_read < size) {
-    ssize_t result = read(fd, buffer + bytes_read, size - bytes_read);
+    ssize_t result = read(fd, (char *)buffer + bytes_read, size - bytes_read);
     if (result == -1) {
-      perror("Failed to read from pipe");
+      if (errno == EINTR) // interrupted by a signal: just try again
+        continue;
       return -1;
     } else if (result == 0) {
       return 0;
@@ -68,9 +69,10 @@ int read_all(int fd, void *buffer, size_t size) {
 int write_all(int fd, const void *buffer, size_t size) {
   size_t bytes_written = 0;
   while (bytes_written < size) {
-    ssize_t result = write(fd, buffer + bytes_written, size - bytes_written);
+    ssize_t result = write(fd, (const char *)buffer + bytes_written, size - bytes_written);
     if (result == -1) {
-      perror("Failed to write to pipe");
+      if (errno == EINTR) // interrupted by a signal: just try again
+        continue;
       return -1;
     }
 

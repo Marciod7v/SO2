@@ -3,7 +3,7 @@
 #define MAX_PIPE_PATH_LENGTH 40
 
 #define MAX_VM_TYPES           128
-#define MAX_VM_ID_STRING       MAX_STRING_SIZE + 4 // 4 = "_" + 3 digits
+#define MAX_VM_ID_STRING       (MAX_STRING_SIZE + 4) // 4 = "_" + 3 digits
 #define MAX_HOSTED_VMS         128
 
 #define MAX_RESERVATIONS       256
@@ -11,3 +11,6 @@
 #define MAX_RESERVATION_VMS    128
 
 #define CLOUDIST_ROOT "/tmp/CloudIST"
+
+// Seconds between SIGTERM and SIGKILL when a reservation exceeds its timeout.
+#define KILL_GRACE_SECONDS 2
