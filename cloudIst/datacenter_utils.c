@@ -5,14 +5,16 @@
 #include <string.h>
 #include <unistd.h>
 #include <fcntl.h>
+#include <signal.h>
+#include <math.h>
+#include <errno.h>
 #include <sys/wait.h>
 #include <sys/resource.h>
 #include <sys/stat.h>
-#include <errno.h>
 
-VMType *VMType_exists(DataCenter *dc, const char* type_id){
-	for(size_t i = 0; i < dc->num_vm_types; i++){
-		if(strncmp(type_id, dc->vm_types[i].id, MAX_STRING_SIZE) == 0){
+VMType *VMType_exists(DataCenter *dc, const char *type_id) {
+	for (size_t i = 0; i < dc->num_vm_types; i++) {
+		if (strncmp(type_id, dc->vm_types[i].id, MAX_STRING_SIZE) == 0) {
 			return &dc->vm_types[i];
 		}
 	}
@@ -20,82 +22,87 @@ VMType *VMType_exists(DataCenter *dc, const char* type_id){
 	return NULL;
 }
 
-/**
- * Checks if a reservation with the given id already exists in the Data Center.
- * 
- * @param dc Pointer to Data Center.
- * @param reservation_id Id of the reservation being checked.
- * 
- * @return 1 if the reservation exists.
- * @return 0 if the reservation does not exist.
- */	
-static int reservation_exists(DataCenter *dc, const char* reservation_id){
-	for(size_t i = 0; i < dc->num_reservations; i++){
-		if(strncmp(reservation_id, dc->reservations[i].id, MAX_STRING_SIZE) == 0){
-			return 1;
-		}
+Reservation *find_reservation_by_id(DataCenter *dc, const char *reservation_id) {
+	for (size_t i = 0; i < dc->num_reservations; i++) {
+		if (strncmp(dc->reservations[i].id, reservation_id, MAX_STRING_SIZE) == 0)
+			return &dc->reservations[i];
 	}
-	return 0;
+
+	return NULL;
 }
 
-#include <stdio.h>
-#include <stdlib.h>
-#include <string.h>
-#include <stdbool.h>
-#include <pthread.h>
-#include <math.h>
+Reservation *find_reservation_by_serial(DataCenter *dc, unsigned long serial) {
+	for (size_t i = 0; i < dc->num_reservations; i++) {
+		if (dc->reservations[i].serial == serial)
+			return &dc->reservations[i];
+	}
+
+	return NULL;
+}
+
+/*
+ * The reservation id is used to build directory paths, so it can not have
+ * characters that would take us out of /tmp/CloudIST.
+ */
+static int reservation_id_is_valid(const char *id) {
+	if (id[0] == '\0' || strcmp(id, ".") == 0 || strcmp(id, "..") == 0)
+		return 0;
+
+	return strchr(id, '/') == NULL;
+}
 
 int reservation_validate(DataCenter *dc, Reservation *reservation) {
-	pthread_mutex_lock(&dc->lock);
+	if (!reservation_id_is_valid(reservation->id)) {
+		fprintf(stderr, "Invalid reservation id.\n");
+		return 1;
+	}
 
-	Resources total_resourcers[dc->num_servers];
+	if (reservation->items_count == 0 || reservation->items_count > MAX_RESERVATIONS_ITEMS) {
+		fprintf(stderr, "Invalid number of items in the reservation.\n");
+		return 1;
+	}
+
+	Resources total_resources[dc->num_servers];
 	size_t count_hosted_vms[dc->num_servers];
-	memset(total_resourcers, 0, sizeof(total_resourcers));
-	memset(count_hosted_vms, 0, sizeof(count_hosted_vms));
 
-	for(size_t i = 0; i < dc->num_servers; i++) {
-		Server *server = &dc->servers[i];
-		total_resourcers[i] = server->total;
+	for (size_t i = 0; i < dc->num_servers; i++) {
+		total_resources[i] = dc->servers[i].total;
 		count_hosted_vms[i] = 0;
 	}
 
 	size_t total_vms = 0;
 	for (size_t i = 0; i < reservation->items_count; i++) {
-		size_t amount = reservation->items[i].amount;
+		ReservationItem *item = &reservation->items[i];
+		size_t amount = item->amount;
 
-    if (amount == 0 || amount > MAX_RESERVATION_VMS - total_vms) {
+		if (amount == 0 || amount > MAX_RESERVATION_VMS - total_vms) {
 			fprintf(stderr, "Reservation exceeds VM limit or has zero VMs.\n");
-			pthread_mutex_unlock(&dc->lock);
 			return 1;
-    }
+		}
 
 		total_vms += amount;
 
-		ReservationItem *item = &reservation->items[i];
 		VMType *vm_type = VMType_exists(dc, item->vm_type_id);
-		size_t server_idx = item->server_id-1;
 
-		if(vm_type == NULL){
+		if (vm_type == NULL) {
 			fprintf(stderr, "VM of type %s does not exist\n", item->vm_type_id);
-        	pthread_mutex_unlock(&dc->lock);
 			return 1;
 		}
 
 		if (item->server_id == 0 || item->server_id > dc->num_servers) {
 			fprintf(stderr, "Invalid server in reservation.\n");
-        	pthread_mutex_unlock(&dc->lock);
 			return 1;
 		}
 
-		for (size_t j = 0; j < item->amount; j++) {
-			if (!resources_can_fit(total_resourcers[server_idx], vm_type->required)) {
+		size_t server_idx = item->server_id - 1;
+
+		for (size_t j = 0; j < amount; j++) {
+			if (!resources_can_fit(total_resources[server_idx], vm_type->required)) {
 				fprintf(stderr, "Server \"%zu\" does not have enough total resources.\n", item->server_id);
-				pthread_mutex_unlock(&dc->lock);
 				return 1;
 			}
 
-			resources_sub(&total_resourcers[server_idx], vm_type->required);
-
+			resources_sub(&total_resources[server_idx], vm_type->required);
 			count_hosted_vms[server_idx]++;
 		}
 
@@ -103,40 +110,41 @@ int reservation_validate(DataCenter *dc, Reservation *reservation) {
 		item->vm_type = vm_type;
 	}
 
-	for(size_t i = 0; i < dc->num_servers; i++) {
-		if(count_hosted_vms[i] > MAX_HOSTED_VMS) {
+	for (size_t i = 0; i < dc->num_servers; i++) {
+		if (count_hosted_vms[i] > MAX_HOSTED_VMS) {
 			fprintf(stderr, "Reservation exceeds VM limit\n");
-			pthread_mutex_unlock(&dc->lock);
 			return 1;
 		}
 	}
-	pthread_mutex_unlock(&dc->lock);
 
 	return 0;
 }
 
-/* 
- * Must hold reservation_lock and all corresponding server locks before calling 
- *
-*/
-static int reservation_apply(DataCenter *dc, Reservation *reservation){
-	VM ** new_vms;
+/*
+ * Places the VMs of the reservation on the servers. Lock held, and the
+ * caller already checked that everything fits.
+ */
+static int reservation_apply(DataCenter *dc, Reservation *reservation) {
 	size_t vm_count = 0;
 	for (size_t i = 0; i < reservation->items_count; i++) {
 		vm_count += reservation->items[i].amount;
 	}
 
-	new_vms = calloc(vm_count, sizeof(VM *));
+	VM *new_vms[MAX_RESERVATION_VMS];
+	size_t allocated = 0;
 
-	for (size_t i = 0; i < vm_count; i++) {
-		new_vms[i] = calloc(1, sizeof(VM));
-		if (new_vms[i] == NULL) { 
+	for (; allocated < vm_count; allocated++) {
+		new_vms[allocated] = calloc(1, sizeof(VM));
+		if (new_vms[allocated] == NULL) {
 			fprintf(stderr, "Failed to allocate VM.\n");
+			for (size_t i = 0; i < allocated; i++)
+				free(new_vms[i]);
 			return 1;
 		}
 	}
 
 	vm_count = 0;
+	reservation->num_vms = 0;
 
 	for (size_t i = 0; i < reservation->items_count; i++) {
 		ReservationItem *item = &reservation->items[i];
@@ -145,17 +153,13 @@ static int reservation_apply(DataCenter *dc, Reservation *reservation){
 		for (size_t j = 0; j < item->amount; j++) {
 			VM *new_vm = new_vms[vm_count++];
 
-			snprintf(new_vm->id,
-                MAX_VM_ID_STRING,
-                "%.*s_%zu",
-                (int)(MAX_VM_ID_STRING - 22), // 22 = "_<index>" + null terminator
-                reservation->id,
-                reservation->num_vms + 1
-            );
+			// Id of the reservation (at most 39 chars) + "_" + at most 3 digits.
+			snprintf(new_vm->id, MAX_VM_ID_STRING, "%s_%zu", reservation->id, reservation->num_vms + 1);
 
 			new_vm->type = item->vm_type;
 			new_vm->server = server;
 			new_vm->state = VM_STATE_RESERVED;
+			new_vm->client_id = reservation->client_id;
 
 			resources_sub(&server->available, item->vm_type->required);
 
@@ -164,180 +168,166 @@ static int reservation_apply(DataCenter *dc, Reservation *reservation){
 		}
 	}
 
+	reservation->running_vms = 0;
 	reservation->state = RES_STATE_PENDING;
-
-	free(new_vms);
 
 	return 0;
 }
 
 int reservation_try_apply(DataCenter *dc, Reservation *reservation) {
-	Resources available_resourcers[dc->num_servers];
-	size_t saved_num_hosted_vms[dc->num_servers];
-	memset(available_resourcers, 0, sizeof(available_resourcers));
-	memset(saved_num_hosted_vms, 0, sizeof(saved_num_hosted_vms));
-
-	pthread_mutex_lock(&dc->lock);
-
-	if (reservation_exists(dc, reservation->id)) {
+	if (find_reservation_by_id(dc, reservation->id) != NULL) {
 		fprintf(stderr, "Reservation with id %s already exists.\n", reservation->id);
-		pthread_mutex_unlock(&dc->lock);
 		return 2;
 	}
 
 	if (dc->num_reservations >= MAX_RESERVATIONS) {
-		pthread_mutex_unlock(&dc->lock);
+		fprintf(stderr, "Too many reservations.\n");
 		return 2;
 	}
 
-	for(size_t i = 0; i < dc->num_servers; i++) {
-		Server *server = &dc->servers[i];
+	Resources available_resources[dc->num_servers];
+	size_t num_hosted_vms[dc->num_servers];
 
-		available_resourcers[i] = server->available;
-		saved_num_hosted_vms[i] = server->num_hosted_vms;
+	for (size_t i = 0; i < dc->num_servers; i++) {
+		available_resources[i] = dc->servers[i].available;
+		num_hosted_vms[i] = dc->servers[i].num_hosted_vms;
 	}
 
 	for (size_t i = 0; i < reservation->items_count; i++) {
 		ReservationItem *item = &reservation->items[i];
-		VMType *vm_type = item->vm_type;
-		size_t server_idx = item->server_id-1;
-
-		if ((saved_num_hosted_vms[server_idx] + item->amount) > MAX_HOSTED_VMS) {
-			pthread_mutex_unlock(&dc->lock);
-			return 1;
-	  	}
+		size_t server_idx = item->server_id - 1;
 
 		for (size_t j = 0; j < item->amount; j++) {
-			if (!resources_can_fit(available_resourcers[server_idx], vm_type->required)) {
-				pthread_mutex_unlock(&dc->lock);
+			if (num_hosted_vms[server_idx] >= MAX_HOSTED_VMS ||
+			    !resources_can_fit(available_resources[server_idx], item->vm_type->required)) {
 				return 1;
 			}
 
-			resources_sub(&available_resourcers[server_idx], vm_type->required);
-			saved_num_hosted_vms[server_idx]++;
+			resources_sub(&available_resources[server_idx], item->vm_type->required);
+			num_hosted_vms[server_idx]++;
 		}
 	}
 
-	reservation_apply(dc, reservation);
-	  
-  	dc->reservations[dc->num_reservations++] = *reservation;
-	
-	pthread_mutex_unlock(&dc->lock);
+	if (reservation_apply(dc, reservation) != 0)
+		return 2;
+
+	reservation->serial = dc->next_serial++;
+	dc->reservations[dc->num_reservations++] = *reservation;
 
 	return 0;
 }
 
+// Gives the resources of the VM back to its server, removes it from the
+// server's list and frees it. The reservation is not touched. (lock held)
+static void vm_free(VM *vm) {
+	Server *server = vm->server;
 
-Reservation *find_pending_reservation(DataCenter *dc, const char *reservation_id) {
-	Reservation *res = NULL;
+	resources_add(&server->available, vm->type->required);
 
-	for (size_t i = 0; i < dc->num_reservations; i++) {
-		if (strcmp(dc->reservations[i].id, reservation_id) == 0) {
-			res = &dc->reservations[i];
-			break;
-		}
-	}
-
-	if (!res) {
-		fprintf(stderr, "Reservation ID %s not found.\n", reservation_id);
-		return NULL;
-	}
-
-	if (res->state != RES_STATE_PENDING) {
-		fprintf(stderr, "Reservation ID %s is not in a pending state.\n", reservation_id);
-		return NULL;
-	}
-
-	return res;
-}
-
-void vm_destroy(DataCenter *dc, pid_t term_vm) {
-	VM * vm_to_destroy = NULL;
-
-	pthread_mutex_lock(&dc->lock);
-
-	for(size_t i = 0; i < dc->num_reservations; i++) {
-		Reservation *reservation = &dc->reservations[i];
-
-		for(size_t k = 0; k < reservation->num_vms; k++) {
-			VM *vm = reservation->vms[k];
-
-			if(vm == NULL || vm->pid != term_vm)
-				continue;
-
-			vm_to_destroy = vm;
-
-			char vm_dir[MAX_PATH_SIZE];
-			int written = snprintf(vm_dir, sizeof(vm_dir), "%s/%s/%s",
-			                       CLOUDIST_ROOT, reservation->id, vm->id);
-
-			if (written > 0 && (size_t)written < sizeof(vm_dir))
-				remove_dir_recursive(vm_dir);
-
-			reservation->vms[k] = NULL;
-			reservation->running_vms--;
-
-			if(reservation->running_vms == 0)
-				reservation_destroy(dc, reservation);
-		}
-	}
-
-	if (vm_to_destroy == NULL) {
-		pthread_mutex_unlock(&dc->lock);
-		return;
-	}
-
-	Server *server = vm_to_destroy->server;
-
-	// Return the VM resources back to the hosting server.
-	resources_add(&server->available, vm_to_destroy->type->required);
-
-	// Remove the VM from the server's hosted VM list.
 	for (size_t j = 0; j < server->num_hosted_vms; j++) {
-		if (server->hosted_vms[j] == vm_to_destroy) {
+		if (server->hosted_vms[j] == vm) {
 			// Shift the remaining VMs one position to the left.
 			memmove(&server->hosted_vms[j],
-							&server->hosted_vms[j + 1],
-							(server->num_hosted_vms - j - 1) * sizeof(VM *));
+			        &server->hosted_vms[j + 1],
+			        (server->num_hosted_vms - j - 1) * sizeof(VM *));
 
 			server->num_hosted_vms--;
 			break;
 		}
 	}
 
-	pthread_mutex_unlock(&dc->lock);
-
-	free(vm_to_destroy);
+	free(vm);
 }
 
-void reservation_destroy(DataCenter *dc, Reservation *reservation) {
-	if(reservation->running_vms != 0)
-		return;
+// Removes the reservation from the list by shifting the remaining ones. (lock held)
+static void reservation_remove(DataCenter *dc, Reservation *reservation) {
+	size_t idx = (size_t)(reservation - dc->reservations);
 
-	// Find the reservation inside the Data Center reservation list.
-	size_t idx;
-	for (idx = 0; idx < dc->num_reservations; idx++) {
-			if (&dc->reservations[idx] == reservation)
-				break;
-	}
-
-	// Reservation not found (should never happen).
-	if (idx == dc->num_reservations)
-		return;
-
-	char res_dir[MAX_PATH_SIZE];
-	int written = snprintf(res_dir, sizeof(res_dir), "%s/%s",
-	                       CLOUDIST_ROOT, reservation->id);
-
-	if (written > 0 && (size_t)written < sizeof(res_dir))
-		rmdir(res_dir);
-
-	// Remove the reservation by shifting the remaining ones.
 	memmove(&dc->reservations[idx],
-					&dc->reservations[idx + 1],
-					(dc->num_reservations - idx - 1) * sizeof(Reservation));
+	        &dc->reservations[idx + 1],
+	        (dc->num_reservations - idx - 1) * sizeof(Reservation));
 
 	dc->num_reservations--;
+}
+
+// Writes "/tmp/CloudIST/<reservation>[/<vm>]" in buffer.
+static int build_path(char *buffer, size_t size, const char *reservation_id, const char *vm_id) {
+	int written;
+
+	if (vm_id == NULL)
+		written = snprintf(buffer, size, "%s/%s", CLOUDIST_ROOT, reservation_id);
+	else
+		written = snprintf(buffer, size, "%s/%s/%s", CLOUDIST_ROOT, reservation_id, vm_id);
+
+	return written < 0 || (size_t)written >= size;
+}
+
+void vm_destroy(DataCenter *dc, pid_t term_vm) {
+	pthread_mutex_lock(&dc->lock);
+
+	for (size_t i = 0; i < dc->num_reservations; i++) {
+		Reservation *reservation = &dc->reservations[i];
+
+		for (size_t k = 0; k < reservation->num_vms; k++) {
+			VM *vm = reservation->vms[k];
+
+			if (vm == NULL || vm->pid != term_vm)
+				continue;
+
+			char path[MAX_PATH_SIZE];
+
+			if (build_path(path, sizeof(path), reservation->id, vm->id) == 0)
+				remove_dir_recursive(path);
+
+			reservation->vms[k] = NULL;
+			reservation->running_vms--;
+			vm_free(vm);
+
+			if (reservation->running_vms == 0) {
+				if (build_path(path, sizeof(path), reservation->id, NULL) == 0)
+					rmdir(path);
+
+				reservation->state = RES_STATE_FINISHED;
+				reservation_remove(dc, reservation);
+			}
+
+			pthread_cond_broadcast(&dc->vm_event);
+			pthread_mutex_unlock(&dc->lock);
+			return;
+		}
+	}
+
+	pthread_mutex_unlock(&dc->lock);
+}
+
+void reservation_cancel(DataCenter *dc, Reservation *reservation) {
+	for (size_t k = 0; k < reservation->num_vms; k++) {
+		if (reservation->vms[k] != NULL) {
+			vm_free(reservation->vms[k]);
+			reservation->vms[k] = NULL;
+		}
+	}
+
+	char path[MAX_PATH_SIZE];
+
+	if (build_path(path, sizeof(path), reservation->id, NULL) == 0 && path_exists(path))
+		remove_dir_recursive(path);
+
+	reservation_remove(dc, reservation);
+	pthread_cond_broadcast(&dc->vm_event);
+}
+
+void reservation_signal_vms(Reservation *reservation, int sig) {
+	for (size_t k = 0; k < reservation->num_vms; k++) {
+		VM *vm = reservation->vms[k];
+
+		// pid <= 1 would mean "no process" or something we must never signal.
+		if (vm == NULL || vm->state != VM_STATE_RUNNING || vm->pid <= 1)
+			continue;
+
+		// Negative pid = the whole process group of the VM.
+		kill(-vm->pid, sig);
+	}
 }
 
 // Creates a directory, ignoring the case where it already exists.
@@ -354,14 +344,8 @@ int vm_prepare_directory(const char *reservation_id, VM *vm, char *vm_dir, size_
 	char res_dir[MAX_PATH_SIZE];
 	char input_folder[MAX_PATH_SIZE];
 
-	int res_written = snprintf(res_dir, sizeof(res_dir), "%s/%s",
-	                           CLOUDIST_ROOT, reservation_id);
-
-	int vm_written = snprintf(vm_dir, size, "%s/%s/%s",
-	                          CLOUDIST_ROOT, reservation_id, vm->id);
-
-	if (res_written < 0 || (size_t)res_written >= sizeof(res_dir) ||
-	    vm_written < 0 || (size_t)vm_written >= size) {
+	if (build_path(res_dir, sizeof(res_dir), reservation_id, NULL) != 0 ||
+	    build_path(vm_dir, size, reservation_id, vm->id) != 0) {
 		fprintf(stderr, "VM directory path too long for VM %s.\n", vm->id);
 		return 1;
 	}
@@ -389,9 +373,9 @@ int vm_prepare_directory(const char *reservation_id, VM *vm, char *vm_dir, size_
 //            / (vCPUs per server * number of servers)
 // May exceed 100; its maximum is 100 * local cores.
 static long vm_cpu_limit(DataCenter *dc, VMType *type) {
-	double limit = 100.0 * type->required.cpu * (double) dc->local_cores
-	               / (dc->servers[0].total.cpu * (double) dc->num_servers);
-	long max_limit = 100 * (long) dc->local_cores;
+	double limit = 100.0 * type->required.cpu * (double)dc->local_cores
+	               / (dc->servers[0].total.cpu * (double)dc->num_servers);
+	long max_limit = 100 * (long)dc->local_cores;
 	long rounded = lround(limit);
 
 	if (rounded < 1)
@@ -403,7 +387,22 @@ static long vm_cpu_limit(DataCenter *dc, VMType *type) {
 	return rounded;
 }
 
-void spawn_vm_child(DataCenter *dc, VM *vm, const char *vm_dir) {
+/*
+ * Runs in the child after fork(). Never returns. Everything that needs
+ * malloc & co. was already prepared by the parent.
+ */
+static void spawn_vm_child(VM *vm, const char *vm_dir, const char *exec_path, const char *cpu_limit_str) {
+	// New process group: the server can signal the VM and all its descendants
+	// (e.g. the workload that cpulimit launches) at once.
+	setpgid(0, 0);
+
+	// The server blocks some signals and ignores SIGPIPE. That is inherited
+	// through fork/exec, so the VM must get the default behavior back.
+	sigset_t empty;
+	sigemptyset(&empty);
+	sigprocmask(SIG_SETMASK, &empty, NULL);
+	signal(SIGPIPE, SIG_DFL);
+
 	// RAM
 	struct rlimit mem_limit;
 	rlim_t ram_bytes = (rlim_t)vm->type->required.ram * 1024 * 1024 * 1024;
@@ -413,110 +412,101 @@ void spawn_vm_child(DataCenter *dc, VM *vm, const char *vm_dir) {
 		perror("Failed to set RAM limit");
 	}
 
-	char cpu_limit_str[32];
-	snprintf(cpu_limit_str, sizeof(cpu_limit_str), "%ld", vm_cpu_limit(dc, vm->type));
-
-	char exec_path[MAX_PATH_SIZE];
-
-	if (absolute_path(vm->type->exec_path, exec_path, MAX_PATH_SIZE) != 0) {
-	    fprintf(stderr, "Failure to retrieve executable's absolute path\n");
+	if (chdir(vm_dir) != 0) {
+		perror("Failure to change directory to VM folder");
 		_exit(1);
 	}
 
-	if (chdir(vm_dir) != 0) {
-        perror("Failure to change directory to VM folder");
-        _exit(1);
-    }
-
 	int null_fd = open("/dev/null", O_WRONLY);
-	if(null_fd == -1) {
+	if (null_fd == -1) {
 		fprintf(stderr, "Failure to open /dev/null\n");
 		_exit(1);
 	}
 
-	close(STDOUT_FILENO);
-	if(dup2(null_fd, STDOUT_FILENO) == -1) {
+	if (dup2(null_fd, STDOUT_FILENO) == -1) {
 		fprintf(stderr, "Failure to redirect child stdout to /dev/null\n");
 		_exit(1);
 	}
 	close(null_fd);
 
 	execlp("cpulimit",
-					"cpulimit",
-					"-q",                 // Mute messages like "process XXXX detected/dead!".
-					"-f",                 // Makes cpu limit run on the foreground.
-					"-l", cpu_limit_str,
-					"--",
-					exec_path,
-					NULL);
+	       "cpulimit",
+	       "-q",                 // Mute messages like "process XXXX detected/dead!".
+	       "-f",                 // Makes cpu limit run on the foreground.
+	       "-l", cpu_limit_str,
+	       "--",
+	       exec_path,
+	       NULL);
 	// failed to exec
 	fprintf(stderr, "Failed to exec for VM %s.\n", vm->id);
 	_exit(1);
 }
 
-int spawn_all_vms(DataCenter *dc, Reservation *res) {
-	for (size_t i = 0; i < res->num_vms; i++) {
-		VM *vm = res->vms[i];
+// Drops a VM that was never launched from its reservation. (lock held)
+static void drop_unlaunched_vm(DataCenter *dc, Reservation *res, VM *vm) {
+	for (size_t k = 0; k < res->num_vms; k++) {
+		if (res->vms[k] != vm)
+			continue;
 
-		char vm_dir[MAX_PATH_SIZE];
+		res->vms[k] = NULL;
+		res->running_vms--;
+		vm_free(vm);
+		break;
+	}
 
-		if (vm_prepare_directory(res->id, vm, vm_dir, sizeof(vm_dir)) != 0) {
-				fprintf(stderr, "Failed to prepare directory for VM %s.\n", vm->id);
-				return 1;
+	if (res->running_vms == 0) {
+		char path[MAX_PATH_SIZE];
+
+		if (build_path(path, sizeof(path), res->id, NULL) == 0)
+			remove_dir_recursive(path);
+
+		reservation_remove(dc, res);
+	}
+
+	pthread_cond_broadcast(&dc->vm_event);
+}
+
+int spawn_all_vms(DataCenter *dc, Reservation *res, VM **vms, char (*vm_dirs)[MAX_PATH_SIZE], size_t count) {
+	int failed = 0;
+
+	for (size_t i = 0; i < count; i++) {
+		VM *vm = vms[i];
+
+		if (failed) {
+			// Something went wrong before: the remaining VMs are not launched.
+			// (res may disappear in the last call, so it is not used after it)
+			if (res != NULL)
+				drop_unlaunched_vm(dc, res, vm);
+			continue;
+		}
+
+		char cpu_limit_str[32];
+		char exec_path[MAX_PATH_SIZE];
+
+		snprintf(cpu_limit_str, sizeof(cpu_limit_str), "%ld", vm_cpu_limit(dc, vm->type));
+
+		if (absolute_path(vm->type->exec_path, exec_path, MAX_PATH_SIZE) != 0) {
+			fprintf(stderr, "Failure to retrieve executable's absolute path\n");
+			failed = 1;
+			drop_unlaunched_vm(dc, res, vm);
+			continue;
 		}
 
 		pid_t pid = fork();
 		if (pid < 0) {
-				fprintf(stderr, "Failed to fork for VM %s.\n", vm->id);
-				return 1;
+			fprintf(stderr, "Failed to fork for VM %s.\n", vm->id);
+			failed = 1;
+			drop_unlaunched_vm(dc, res, vm);
 		} else if (pid == 0) {
-				spawn_vm_child(dc, vm, vm_dir); // does not return
+			spawn_vm_child(vm, vm_dirs[i], exec_path, cpu_limit_str); // does not return
 		} else {
-				vm->pid = pid;
-				vm->state = VM_STATE_RUNNING;
+			// Also done by the child: whoever runs first wins, so that the
+			// group exists when we send the first signal.
+			setpgid(pid, pid);
+			vm->pid = pid;
+			vm->state = VM_STATE_RUNNING;
 		}
 	}
 
-	return 0;
-}
-
-void wait_for_all_vms(DataCenter *dc, Reservation *reservation) {
-	size_t num_vms = reservation->num_vms;
-	size_t running_vms = reservation->running_vms;
-	for (size_t i = 0; i < num_vms && running_vms > 0; i++) {
-		VM *vm = reservation->vms[i];
-		if (vm == NULL || vm->state != VM_STATE_RUNNING)
-			continue;
-
-		pid_t vm_pid = vm->pid;
-		int status;
-		pid_t result;
-		result = waitpid(vm_pid, &status, 0);
-
-		if (result == -1) {
-			perror("waitpid failed");
-			continue;
-		}
-
-		vm_destroy(dc, vm_pid);
-		running_vms--;
-	}
-}
-
-const char *vm_state_to_string(VMState state) {
-    switch (state) {
-        case VM_STATE_RESERVED:   return "RESERVED";
-        case VM_STATE_RUNNING:    return "RUNNING";
-        case VM_STATE_TERMINATED: return "TERMINATED";
-        default:                  return "UNKNOWN";
-    }
-}
-
-const char *res_state_to_string(ReservationState state) {
-    switch (state) {
-			case RES_STATE_PENDING:  return "PENDING";
-			case RES_STATE_RUNNING:  return "RUNNING";
-			case RES_STATE_FINISHED: return "FINISHED";
-			default:                 return "UNKNOWN";
-    }
+	return failed;
 }
