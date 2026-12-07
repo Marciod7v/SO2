@@ -19,6 +19,50 @@ static void add_seconds(struct timespec *ts, time_t seconds) {
   ts->tv_sec += seconds;
 }
 
+// Pause between checks of the process groups while we wait for them to end.
+#define GROUP_CHECK_MSEC 50
+
+// Time point "now + msec".
+static struct timespec after_msec(long msec) {
+  struct timespec ts;
+
+  clock_gettime(CLOCK_MONOTONIC, &ts);
+  ts.tv_sec += msec / 1000;
+  ts.tv_nsec += (msec % 1000) * 1000000L;
+
+  if (ts.tv_nsec >= 1000000000L) {
+    ts.tv_sec++;
+    ts.tv_nsec -= 1000000000L;
+  }
+
+  return ts;
+}
+
+static int time_passed(const struct timespec *deadline) {
+  struct timespec now;
+
+  clock_gettime(CLOCK_MONOTONIC, &now);
+
+  return now.tv_sec > deadline->tv_sec ||
+         (now.tv_sec == deadline->tv_sec && now.tv_nsec >= deadline->tv_nsec);
+}
+
+/*
+ * Waits (lock held) until the process groups have no processes left or the
+ * deadline passes. Returns 1 if there are still processes alive.
+ *
+ * The VM process (cpulimit) can end before the program it launched, so the
+ * groups must be checked directly and not only the reservation.
+ */
+static int wait_groups_end(DataCenter *dc, const pid_t *pids, size_t count, const struct timespec *deadline) {
+  while (dc->running && groups_alive(pids, count) && !time_passed(deadline)) {
+    struct timespec tick = after_msec(GROUP_CHECK_MSEC);
+    pthread_cond_timedwait(&dc->vm_event, &dc->lock, &tick);
+  }
+
+  return groups_alive(pids, count);
+}
+
 /*
  * Thread that collects the VMs (child processes) that end, one by one, and
  * releases their resources.
@@ -125,24 +169,37 @@ void datacenter_destroy(DataCenter *dc) {
 
   pthread_mutex_lock(&dc->lock);
 
-  // The VMs that are still running are asked to stop and, if they do not,
-  // killed after the grace period.
-  for (size_t i = 0; i < dc->num_reservations; i++)
-    reservation_signal_vms(&dc->reservations[i], SIGTERM);
+  // The VMs that are still running are asked to stop (SIGTERM) and, if
+  // their processes are still there after the grace period, killed (SIGKILL).
+  size_t max_pids = dc->num_reservations * MAX_RESERVATION_VMS;
+  pid_t *pids = malloc((max_pids > 0 ? max_pids : 1) * sizeof(pid_t));
+  size_t count = 0;
 
-  struct timespec deadline;
-  clock_gettime(CLOCK_MONOTONIC, &deadline);
-  add_seconds(&deadline, KILL_GRACE_SECONDS);
-
-  if (wait_no_reservations(dc, &deadline)) {
+  if (pids != NULL) {
     for (size_t i = 0; i < dc->num_reservations; i++)
-      reservation_signal_vms(&dc->reservations[i], SIGKILL);
+      count += reservation_collect_pids(&dc->reservations[i], pids + count, max_pids - count);
 
-    // Reservations whose VMs were never launched have nobody to end them.
+    signal_groups(pids, count, SIGTERM);
+
+    struct timespec deadline;
     clock_gettime(CLOCK_MONOTONIC, &deadline);
     add_seconds(&deadline, KILL_GRACE_SECONDS);
-    wait_no_reservations(dc, &deadline);
+
+    // This function stops waiting when dc->running is 0, and it is already
+    // 0 here, so wait directly.
+    while (groups_alive(pids, count) && !time_passed(&deadline)) {
+      struct timespec tick = after_msec(GROUP_CHECK_MSEC);
+      pthread_cond_timedwait(&dc->vm_event, &dc->lock, &tick);
+    }
+
+    signal_groups(pids, count, SIGKILL);
+    free(pids);
   }
+
+  // Wait for the waiter thread to collect the VMs. Reservations whose VMs
+  // were never launched have nobody to end them, so this is limited in time.
+  struct timespec deadline = after_msec(KILL_GRACE_SECONDS * 1000L);
+  wait_no_reservations(dc, &deadline);
 
   // The timeout threads use dc, so they must be gone before it is destroyed.
   while (dc->active_timers > 0)
@@ -297,31 +354,24 @@ static void *datacenter_timeout_thread(void *arg) {
   res = find_reservation_by_serial(dc, targ.serial);
 
   if (expired && dc->running && res != NULL) {
+    pid_t pids[MAX_RESERVATION_VMS];
+    size_t count = reservation_collect_pids(res, pids, MAX_RESERVATION_VMS);
+
     client_pid = res->client_pid;
-    reservation_signal_vms(res, SIGTERM);
+    signal_groups(pids, count, SIGTERM);
 
-    // 2. Grace period.
-    clock_gettime(CLOCK_MONOTONIC, &deadline);
-    add_seconds(&deadline, KILL_GRACE_SECONDS);
+    // 2. Grace period: the processes may take up to KILL_GRACE_SECONDS to end.
+    deadline = after_msec(KILL_GRACE_SECONDS * 1000L);
 
-    while (dc->running && (res = find_reservation_by_serial(dc, targ.serial)) != NULL) {
-      client_pid = res->client_pid;
-
-      if (pthread_cond_timedwait(&dc->vm_event, &dc->lock, &deadline) == ETIMEDOUT)
-        break;
+    if (wait_groups_end(dc, pids, count, &deadline)) {
+      // 3. They did not end: SIGKILL.
+      signal_groups(pids, count, SIGKILL);
     }
 
-    res = find_reservation_by_serial(dc, targ.serial);
-
-    // 3. Still alive: SIGKILL, and wait until they are all gone.
-    if (dc->running && res != NULL) {
+    // Wait until the waiter thread collects the VMs (the reservation ends).
+    while (dc->running && (res = find_reservation_by_serial(dc, targ.serial)) != NULL) {
       client_pid = res->client_pid;
-      reservation_signal_vms(res, SIGKILL);
-
-      while (dc->running && (res = find_reservation_by_serial(dc, targ.serial)) != NULL) {
-        client_pid = res->client_pid;
-        pthread_cond_wait(&dc->vm_event, &dc->lock);
-      }
+      pthread_cond_wait(&dc->vm_event, &dc->lock);
     }
   } else {
     expired = 0;

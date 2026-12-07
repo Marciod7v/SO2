@@ -81,6 +81,27 @@ void reservation_cancel(DataCenter *dc, Reservation *reservation);
 void reservation_signal_vms(Reservation *reservation, int sig);
 
 /**
+ * Copies the pid of every launched VM of the reservation to out (at most max
+ * of them). The pid of a VM is also the id of its process group. (lock held)
+ *
+ * @return Number of pids copied.
+ */
+size_t reservation_collect_pids(Reservation *reservation, pid_t *out, size_t max);
+
+/**
+ * Sends a signal to the process groups with the given ids.
+ */
+void signal_groups(const pid_t *pids, size_t count, int sig);
+
+/**
+ * Checks if any of the process groups still has processes. This is needed
+ * because the VM process (cpulimit) can end before the program it launched.
+ *
+ * @return 1 if at least one group still has processes, 0 otherwise.
+ */
+int groups_alive(const pid_t *pids, size_t count);
+
+/**
  * Builds the VM directory path (/tmp/CloudIST/<reservation>/<vm>), creates it
  * along with any missing parent, and recursively copies the VM type's input
  * directory into it. Runs before fork(), so each VM has its own private copy.

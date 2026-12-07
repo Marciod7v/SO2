@@ -330,6 +330,34 @@ void reservation_signal_vms(Reservation *reservation, int sig) {
 	}
 }
 
+size_t reservation_collect_pids(Reservation *reservation, pid_t *out, size_t max) {
+	size_t count = 0;
+
+	for (size_t k = 0; k < reservation->num_vms && count < max; k++) {
+		VM *vm = reservation->vms[k];
+
+		if (vm != NULL && vm->state == VM_STATE_RUNNING && vm->pid > 1)
+			out[count++] = vm->pid;
+	}
+
+	return count;
+}
+
+void signal_groups(const pid_t *pids, size_t count, int sig) {
+	for (size_t i = 0; i < count; i++)
+		kill(-pids[i], sig);
+}
+
+int groups_alive(const pid_t *pids, size_t count) {
+	for (size_t i = 0; i < count; i++) {
+		// Signal 0 only checks if there is somebody to receive the signals.
+		if (kill(-pids[i], 0) == 0)
+			return 1;
+	}
+
+	return 0;
+}
+
 // Creates a directory, ignoring the case where it already exists.
 static int make_dir(const char *path) {
 	if (mkdir(path, 0755) != 0 && errno != EEXIST) {
