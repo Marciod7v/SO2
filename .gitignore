@@ -6,5 +6,6 @@
 *.out
 
 # Executable 
-cloudIST*:Zone.Identifier
+cloudIST
+*:Zone.Identifier
 client/client
