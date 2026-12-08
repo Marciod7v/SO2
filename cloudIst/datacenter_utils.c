@@ -11,6 +11,7 @@
 #include <sys/wait.h>
 #include <sys/resource.h>
 #include <sys/stat.h>
+#include <dirent.h>
 
 VMType *VMType_exists(DataCenter *dc, const char *type_id) {
 	for (size_t i = 0; i < dc->num_vm_types; i++) {
@@ -348,10 +349,109 @@ void signal_groups(const pid_t *pids, size_t count, int sig) {
 		kill(-pids[i], sig);
 }
 
-int groups_alive(const pid_t *pids, size_t count) {
+// Reads the state letter and the parent of a process from /proc.
+// Returns 0 on success, 1 if the process does not exist.
+static int read_proc_stat(pid_t pid, char *state, pid_t *ppid) {
+	char path[64];
+	snprintf(path, sizeof(path), "/proc/%d/stat", (int) pid);
+
+	FILE *file = fopen(path, "r");
+	if (file == NULL)
+		return 1;
+
+	char buf[512];
+	size_t len = fread(buf, 1, sizeof(buf) - 1, file);
+	fclose(file);
+	buf[len] = '\0';
+
+	// Format: "pid (name) S ppid ...". The name may have spaces or ')', so
+	// the fields are read after the LAST ')'.
+	char *paren = strrchr(buf, ')');
+	char st;
+	int parent;
+
+	if (paren == NULL || sscanf(paren + 1, " %c %d", &st, &parent) != 2)
+		return 1;
+
+	*state = st;
+	*ppid = (pid_t) parent;
+	return 0;
+}
+
+#define MAX_SYSTEM_PROCESSES 8192
+
+static int contains_pid(const pid_t *list, size_t count, pid_t pid) {
 	for (size_t i = 0; i < count; i++) {
-		// Signal 0 only checks if there is somebody to receive the signals.
-		if (kill(-pids[i], 0) == 0)
+		if (list[i] == pid)
+			return 1;
+	}
+
+	return 0;
+}
+
+size_t collect_processes(const pid_t *roots, size_t nroots, pid_t *out, size_t max) {
+	size_t count = 0;
+
+	for (size_t i = 0; i < nroots && count < max; i++)
+		out[count++] = roots[i];
+
+	// 1. Photo of the process table: every process with its parent.
+	pid_t *all_pid = malloc(2 * MAX_SYSTEM_PROCESSES * sizeof(pid_t));
+	DIR *proc = opendir("/proc");
+
+	if (all_pid == NULL || proc == NULL) {
+		free(all_pid);
+		if (proc != NULL)
+			closedir(proc);
+		return count;
+	}
+
+	pid_t *all_ppid = all_pid + MAX_SYSTEM_PROCESSES;
+	size_t total = 0;
+	struct dirent *entry;
+
+	while ((entry = readdir(proc)) != NULL && total < MAX_SYSTEM_PROCESSES) {
+		char *end;
+		long value = strtol(entry->d_name, &end, 10);
+		char state;
+		pid_t parent;
+
+		if (*end != '\0' || value <= 0 || read_proc_stat((pid_t) value, &state, &parent) != 0)
+			continue;
+
+		all_pid[total] = (pid_t) value;
+		all_ppid[total] = parent;
+		total++;
+	}
+
+	closedir(proc);
+
+	// 2. Starting from the roots, adds the children of everyone in the list.
+	// The list grows while it is walked, so grandchildren are included too.
+	for (size_t i = 0; i < count; i++) {
+		for (size_t j = 0; j < total && count < max; j++) {
+			if (all_ppid[j] == out[i] && !contains_pid(out, count, all_pid[j]))
+				out[count++] = all_pid[j];
+		}
+	}
+
+	free(all_pid);
+	return count;
+}
+
+void signal_processes(const pid_t *pids, size_t count, int sig) {
+	for (size_t i = 0; i < count; i++) {
+		if (pids[i] > 1)
+			kill(pids[i], sig);
+	}
+}
+
+int processes_alive(const pid_t *pids, size_t count) {
+	for (size_t i = 0; i < count; i++) {
+		char state;
+		pid_t parent;
+
+		if (read_proc_stat(pids[i], &state, &parent) == 0 && state != 'Z' && state != 'X')
 			return 1;
 	}
 
@@ -397,31 +497,13 @@ int vm_prepare_directory(const char *reservation_id, VM *vm, char *vm_dir, size_
 	return 0;
 }
 
-// CPULIMIT = 100 * VM vCPUs * local cores selected for CloudIST
-//            / (vCPUs per server * number of servers)
-// May exceed 100; its maximum is 100 * local cores.
-static long vm_cpu_limit(DataCenter *dc, VMType *type) {
-	double limit = 100.0 * type->required.cpu * (double)dc->local_cores
-	               / (dc->servers[0].total.cpu * (double)dc->num_servers);
-	long max_limit = 100 * (long)dc->local_cores;
-	long rounded = lround(limit);
-
-	if (rounded < 1)
-		return 1;
-
-	if (rounded > max_limit)
-		return max_limit;
-
-	return rounded;
-}
-
 /*
  * Runs in the child after fork(). Never returns. Everything that needs
  * malloc & co. was already prepared by the parent.
  */
-static void spawn_vm_child(VM *vm, const char *vm_dir, const char *exec_path, const char *cpu_limit_str) {
+static void spawn_vm_child(VM *vm, const char *vm_dir, const char *exec_path) {
 	// New process group: the server can signal the VM and all its descendants
-	// (e.g. the workload that cpulimit launches) at once.
+	// (e.g. processes launched by the executable) at once.
 	setpgid(0, 0);
 
 	// The server blocks some signals and ignores SIGPIPE. That is inherited
@@ -457,14 +539,9 @@ static void spawn_vm_child(VM *vm, const char *vm_dir, const char *exec_path, co
 	}
 	close(null_fd);
 
-	execlp("cpulimit",
-	       "cpulimit",
-	       "-q",                 // Mute messages like "process XXXX detected/dead!".
-	       "-f",                 // Makes cpu limit run on the foreground.
-	       "-l", cpu_limit_str,
-	       "--",
-	       exec_path,
-	       NULL);
+	// The executable runs directly (without cpulimit), so the pid of this
+	// process is the pid of the program and signals reach it.
+	execl(exec_path, exec_path, (char *)NULL);
 	// failed to exec
 	fprintf(stderr, "Failed to exec for VM %s.\n", vm->id);
 	_exit(1);
@@ -508,10 +585,7 @@ int spawn_all_vms(DataCenter *dc, Reservation *res, VM **vms, char (*vm_dirs)[MA
 			continue;
 		}
 
-		char cpu_limit_str[32];
 		char exec_path[MAX_PATH_SIZE];
-
-		snprintf(cpu_limit_str, sizeof(cpu_limit_str), "%ld", vm_cpu_limit(dc, vm->type));
 
 		if (absolute_path(vm->type->exec_path, exec_path, MAX_PATH_SIZE) != 0) {
 			fprintf(stderr, "Failure to retrieve executable's absolute path\n");
@@ -526,7 +600,7 @@ int spawn_all_vms(DataCenter *dc, Reservation *res, VM **vms, char (*vm_dirs)[MA
 			failed = 1;
 			drop_unlaunched_vm(dc, res, vm);
 		} else if (pid == 0) {
-			spawn_vm_child(vm, vm_dirs[i], exec_path, cpu_limit_str); // does not return
+			spawn_vm_child(vm, vm_dirs[i], exec_path); // does not return
 		} else {
 			// Also done by the child: whoever runs first wins, so that the
 			// group exists when we send the first signal.

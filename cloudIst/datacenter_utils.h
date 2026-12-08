@@ -94,12 +94,29 @@ size_t reservation_collect_pids(Reservation *reservation, pid_t *out, size_t max
 void signal_groups(const pid_t *pids, size_t count, int sig);
 
 /**
- * Checks if any of the process groups still has processes. This is needed
- * because the VM process (cpulimit) can end before the program it launched.
+ * Writes in out the given processes and all their descendants (children,
+ * grandchildren...), reading the process table in /proc.
  *
- * @return 1 if at least one group still has processes, 0 otherwise.
+ * This is needed because the executable of a VM may launch other processes
+ * (e.g. a script running "sleep"), possibly in another process group, that
+ * outlive it. So the list is made BEFORE the first signal is sent.
+ *
+ * @return Number of pids written (at most max).
  */
-int groups_alive(const pid_t *pids, size_t count);
+size_t collect_processes(const pid_t *roots, size_t nroots, pid_t *out, size_t max);
+
+/**
+ * Sends a signal to each one of the processes (not to groups).
+ */
+void signal_processes(const pid_t *pids, size_t count, int sig);
+
+/**
+ * Checks if any of the processes is still running. Zombies (already dead,
+ * waiting to be collected) do not count.
+ *
+ * @return 1 if at least one is running, 0 otherwise.
+ */
+int processes_alive(const pid_t *pids, size_t count);
 
 /**
  * Builds the VM directory path (/tmp/CloudIST/<reservation>/<vm>), creates it

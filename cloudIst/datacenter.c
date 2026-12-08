@@ -47,20 +47,23 @@ static int time_passed(const struct timespec *deadline) {
          (now.tv_sec == deadline->tv_sec && now.tv_nsec >= deadline->tv_nsec);
 }
 
+// Most processes we keep track of when a reservation is stopped (VMs and their descendants).
+#define MAX_TRACKED_PROCESSES 1024
+
 /*
- * Waits (lock held) until the process groups have no processes left or the
- * deadline passes. Returns 1 if there are still processes alive.
+ * Waits (lock held) until none of the processes is running or the deadline
+ * passes. Returns 1 if there are still processes running.
  *
- * The VM process (cpulimit) can end before the program it launched, so the
- * groups must be checked directly and not only the reservation.
+ * The VM may have launched other processes that outlive it, so the
+ * processes must be checked directly and not only the reservation.
  */
-static int wait_groups_end(DataCenter *dc, const pid_t *pids, size_t count, const struct timespec *deadline) {
-  while (dc->running && groups_alive(pids, count) && !time_passed(deadline)) {
+static int wait_processes_end(DataCenter *dc, const pid_t *pids, size_t count, const struct timespec *deadline) {
+  while (dc->running && processes_alive(pids, count) && !time_passed(deadline)) {
     struct timespec tick = after_msec(GROUP_CHECK_MSEC);
     pthread_cond_timedwait(&dc->vm_event, &dc->lock, &tick);
   }
 
-  return groups_alive(pids, count);
+  return processes_alive(pids, count);
 }
 
 /*
@@ -171,30 +174,40 @@ void datacenter_destroy(DataCenter *dc) {
 
   // The VMs that are still running are asked to stop (SIGTERM) and, if
   // their processes are still there after the grace period, killed (SIGKILL).
-  size_t max_pids = dc->num_reservations * MAX_RESERVATION_VMS;
-  pid_t *pids = malloc((max_pids > 0 ? max_pids : 1) * sizeof(pid_t));
-  size_t count = 0;
+  size_t max_roots = dc->num_reservations * MAX_RESERVATION_VMS;
+  pid_t *roots = malloc((max_roots > 0 ? max_roots : 1) * sizeof(pid_t));
+  pid_t *procs = malloc(MAX_TRACKED_PROCESSES * sizeof(pid_t));
 
-  if (pids != NULL) {
+  if (roots != NULL && procs != NULL) {
+    size_t nroots = 0;
+
     for (size_t i = 0; i < dc->num_reservations; i++)
-      count += reservation_collect_pids(&dc->reservations[i], pids + count, max_pids - count);
+      nroots += reservation_collect_pids(&dc->reservations[i], roots + nroots, max_roots - nroots);
 
-    signal_groups(pids, count, SIGTERM);
+    // The list of processes is made before the first signal (see collect_processes).
+    size_t count = collect_processes(roots, nroots, procs, MAX_TRACKED_PROCESSES);
 
-    struct timespec deadline;
-    clock_gettime(CLOCK_MONOTONIC, &deadline);
-    add_seconds(&deadline, KILL_GRACE_SECONDS);
+    signal_groups(roots, nroots, SIGTERM);
+    signal_processes(procs, count, SIGTERM);
 
-    // This function stops waiting when dc->running is 0, and it is already
-    // 0 here, so wait directly.
-    while (groups_alive(pids, count) && !time_passed(&deadline)) {
+    struct timespec grace;
+    clock_gettime(CLOCK_MONOTONIC, &grace);
+    add_seconds(&grace, KILL_GRACE_SECONDS);
+
+    // dc->running is already 0 here, so wait_processes_end can not be used.
+    while (processes_alive(procs, count) && !time_passed(&grace)) {
       struct timespec tick = after_msec(GROUP_CHECK_MSEC);
       pthread_cond_timedwait(&dc->vm_event, &dc->lock, &tick);
     }
 
-    signal_groups(pids, count, SIGKILL);
-    free(pids);
+    if (processes_alive(procs, count)) {
+      signal_groups(roots, nroots, SIGKILL);
+      signal_processes(procs, count, SIGKILL);
+    }
   }
+
+  free(roots);
+  free(procs);
 
   // Wait for the waiter thread to collect the VMs. Reservations whose VMs
   // were never launched have nobody to end them, so this is limited in time.
@@ -354,18 +367,24 @@ static void *datacenter_timeout_thread(void *arg) {
   res = find_reservation_by_serial(dc, targ.serial);
 
   if (expired && dc->running && res != NULL) {
-    pid_t pids[MAX_RESERVATION_VMS];
-    size_t count = reservation_collect_pids(res, pids, MAX_RESERVATION_VMS);
+    pid_t roots[MAX_RESERVATION_VMS];
+    pid_t procs[MAX_TRACKED_PROCESSES];
+    size_t nroots = reservation_collect_pids(res, roots, MAX_RESERVATION_VMS);
+
+    // The list of processes is made before the first signal (see collect_processes).
+    size_t count = collect_processes(roots, nroots, procs, MAX_TRACKED_PROCESSES);
 
     client_pid = res->client_pid;
-    signal_groups(pids, count, SIGTERM);
+    signal_groups(roots, nroots, SIGTERM);
+    signal_processes(procs, count, SIGTERM);
 
     // 2. Grace period: the processes may take up to KILL_GRACE_SECONDS to end.
     deadline = after_msec(KILL_GRACE_SECONDS * 1000L);
 
-    if (wait_groups_end(dc, pids, count, &deadline)) {
+    if (wait_processes_end(dc, procs, count, &deadline)) {
       // 3. They did not end: SIGKILL.
-      signal_groups(pids, count, SIGKILL);
+      signal_groups(roots, nroots, SIGKILL);
+      signal_processes(procs, count, SIGKILL);
     }
 
     // Wait until the waiter thread collects the VMs (the reservation ends).
